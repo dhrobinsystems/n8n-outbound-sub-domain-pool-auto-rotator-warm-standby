@@ -1,0 +1,28 @@
+{
+  "policyVersion": "1.0.0",
+  "defaults": {
+    "dryRun": true,
+    "allowLiveMutations": false,
+    "quarantineDegradedDomain": true,
+    "preserveDailyVolumeCap": true,
+    "providerType": "mock"
+  },
+  "thresholds": {
+    "spamComplaintRatePctMax": 0.3,
+    "hardBounceRatePctMax": 2.0,
+    "minSendSampleSize24h": 250,
+    "maxRotationsPerRun": 3
+  },
+  "standbySelection": {
+    "requiredRole": "warm_standby",
+    "requiredStatus": "warmed_ready",
+    "sortBy": "warmupScore",
+    "sortOrder": "desc"
+  },
+  "retryPolicy": {
+    "maxAttempts": 4,
+    "baseDelayMs": 1000,
+    "maxDelayMs": 8000,
+    "backoffStrategy": "exponential"
+  }
+}
