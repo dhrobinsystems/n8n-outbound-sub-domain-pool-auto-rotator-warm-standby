@@ -8,6 +8,8 @@ An n8n automation workflow for monitoring outbound sending sub-domains, detectin
 
 ## Architecture & Workflow Overview
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 The workflow runs on a **30-minute scheduled health check** (`Schedule Health Check (30m)`) or via **manual HTTP webhook dispatch** (`Manual Rotation Webhook`) at `/outbound-subdomain-pool-rotator`.
 
 ### Pipeline Stages
