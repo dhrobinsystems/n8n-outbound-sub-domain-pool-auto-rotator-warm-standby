@@ -9,6 +9,7 @@ An n8n automation workflow for continuously monitoring outbound sending sub-doma
 ## Table of Contents
 
 - [Architecture & Workflow Overview](#architecture--workflow-overview)
+- [Mermaid Workflow & Failover Diagrams](#mermaid-workflow--failover-diagrams)
 - [Node-by-Node Execution Pipeline](#node-by-node-execution-pipeline)
 - [Rotation Math, Thresholds & Failover Rules](#rotation-math-thresholds--failover-rules)
 - [Configuration & Safety Controls Reference](#configuration--safety-controls-reference)
@@ -36,6 +37,57 @@ This workflow implements a deterministic, guardrailed control loop:
 4. **Validation & Failover Planning:** Checks schema and metric integrity, enforces a minimum sample size (`minSampleSize`), flags degraded `active_primary` sub-domains, ranks eligible `warm_standby` candidates by `warmupScore`, and computes mailbox/campaign remappings.
 5. **Execution or Dry-Run Simulation:** Simulates rotations (`SIMULATED_DRY_RUN`) with rollback snapshots by default, or executes rotations with exponential backoff retries when `dryRun === false` and `allowLiveMutations === true`.
 6. **Idempotent State & Audit Reporting:** Persists `lastRotationState` in workflow static data (`$getWorkflowStaticData('global')`), calculates protected daily send capacity, and dispatches Slack and/or generic webhook alerts when actionable events occur.
+
+---
+
+## Mermaid Workflow & Failover Diagrams
+
+### End-to-End n8n Execution Flow
+
+```mermaid
+flowchart TD
+    A["Schedule Health Check (30m)"] --> C["Normalize Config & Pool Input"]
+    B["Manual Rotation Webhook\nPOST /outbound-subdomain-pool-rotator"] --> C
+    C --> D["Fetch Sub-Domain Pool Telemetry\n(Fixture / Payload or Live API)"]
+    D --> E["Evaluate Health & Plan Failover\n(Rates, Sample Gate, Standby Match)"]
+    E --> F{"Validation Passed?\nhasValidationErrors == false"}
+    F -- "False (Errors Found)" --> G["Format Validation Abort\nABORTED_VALIDATION_FAILED"]
+    F -- "True (Valid Pool)" --> H{"Effective Mode"}
+    H -- "DRY_RUN or !ALLOW_LIVE_MUTATIONS" --> I["Simulate Rotation\nSIMULATED_DRY_RUN + Rollback Snapshot"]
+    H -- "LIVE_MUTATION" --> J["Execute Failover Rotation\nExponential Backoff Retries"]
+    I --> K["Update State & Build Audit Report\n($getWorkflowStaticData('global'))"]
+    J --> K
+    K --> L{"Actionable Events?\nRotations / Unfulfilled / Failures"}
+    L -- "Yes" --> M["Dispatch Audit & Alert Webhooks\n(Slack & Generic Webhook)"]
+    L -- "No" --> N["Return Summary Report"]
+    M --> N
+```
+
+### Degraded Primary to Warm-Standby Failover Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant T as Trigger (Schedule / Webhook)
+    participant N as Normalize & Telemetry Nodes
+    participant P as Failover Planner
+    participant X as Rotation Executor
+    participant S as Workflow Static State & Alerts
+
+    T->>N: Invoke run with env + optional payload overrides
+    N->>N: Compute spamRatePct & bounceRatePct (24h window)
+    N->>P: Pass normalized domains & mailbox mappings
+    P->>P: Filter active_primary with sentCount24h >= minSampleSize
+    P->>P: Pair degraded domains with highest warmupScore warm_standby
+    P->>X: Emit rotationPlans (mailbox remaps + preserved caps)
+    alt DRY_RUN = true or ALLOW_LIVE_MUTATIONS = false
+        X->>S: Record SIMULATED_DRY_RUN + rollbackSnapshot
+    else LIVE_MUTATION enabled
+        X->>X: Retry POST /domains/failover-rotate with backoff
+        X->>S: Record APPLIED_LIVE or failedRotations
+    end
+    S->>S: Persist lastRotationState & notify Slack/Webhook if needed
+```
 
 ---
 
