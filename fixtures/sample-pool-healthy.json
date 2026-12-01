@@ -1,0 +1,46 @@
+{
+  "dryRun": true,
+  "allowLiveMutations": false,
+  "providerType": "mock",
+  "domainPool": [
+    {
+      "domain": "out1.example.invalid",
+      "parentDomain": "example.invalid",
+      "role": "active_primary",
+      "status": "healthy",
+      "dailySendCap": 1500,
+      "sentCount24h": 1200,
+      "spamComplaints24h": 1,
+      "hardBounces24h": 10,
+      "mailboxes": [
+        {
+          "id": "mb_101",
+          "address": "alex@out1.example.invalid",
+          "activeCampaigns": [
+            "cmp_q4_saas_na"
+          ],
+          "dailyCap": 1500
+        }
+      ]
+    },
+    {
+      "domain": "warm1.example.invalid",
+      "parentDomain": "example.invalid",
+      "role": "warm_standby",
+      "status": "warmed_ready",
+      "dailySendCap": 1500,
+      "sentCount24h": 100,
+      "spamComplaints24h": 0,
+      "hardBounces24h": 0,
+      "warmupScore": 99,
+      "mailboxes": [
+        {
+          "id": "mb_301",
+          "address": "alex@warm1.example.invalid",
+          "activeCampaigns": [],
+          "dailyCap": 1500
+        }
+      ]
+    }
+  ]
+}

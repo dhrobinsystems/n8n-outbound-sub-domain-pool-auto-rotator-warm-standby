@@ -1,0 +1,100 @@
+{
+  "dryRun": true,
+  "allowLiveMutations": false,
+  "providerType": "mock",
+  "domainPool": [
+    {
+      "domain": "out1.example.invalid",
+      "parentDomain": "example.invalid",
+      "role": "active_primary",
+      "status": "healthy",
+      "dailySendCap": 1500,
+      "sentCount24h": 1420,
+      "spamComplaints24h": 7,
+      "hardBounces24h": 34,
+      "mailboxes": [
+        {
+          "id": "mb_101",
+          "address": "alex@out1.example.invalid",
+          "activeCampaigns": [
+            "cmp_q4_saas_na",
+            "cmp_q4_revops_eu"
+          ],
+          "dailyCap": 750
+        },
+        {
+          "id": "mb_102",
+          "address": "jordan@out1.example.invalid",
+          "activeCampaigns": [
+            "cmp_q4_saas_na"
+          ],
+          "dailyCap": 750
+        }
+      ]
+    },
+    {
+      "domain": "out2.example.invalid",
+      "parentDomain": "example.invalid",
+      "role": "active_primary",
+      "status": "healthy",
+      "dailySendCap": 1500,
+      "sentCount24h": 1180,
+      "spamComplaints24h": 1,
+      "hardBounces24h": 9,
+      "mailboxes": [
+        {
+          "id": "mb_201",
+          "address": "taylor@out2.example.invalid",
+          "activeCampaigns": [
+            "cmp_q4_fintech_na"
+          ],
+          "dailyCap": 1500
+        }
+      ]
+    },
+    {
+      "domain": "warm1.example.invalid",
+      "parentDomain": "example.invalid",
+      "role": "warm_standby",
+      "status": "warmed_ready",
+      "dailySendCap": 1500,
+      "sentCount24h": 120,
+      "spamComplaints24h": 0,
+      "hardBounces24h": 1,
+      "warmupScore": 98,
+      "mailboxes": [
+        {
+          "id": "mb_301",
+          "address": "alex@warm1.example.invalid",
+          "activeCampaigns": [],
+          "dailyCap": 750
+        },
+        {
+          "id": "mb_302",
+          "address": "jordan@warm1.example.invalid",
+          "activeCampaigns": [],
+          "dailyCap": 750
+        }
+      ]
+    },
+    {
+      "domain": "warm2.example.invalid",
+      "parentDomain": "example.invalid",
+      "role": "warm_standby",
+      "status": "warmed_ready",
+      "dailySendCap": 1500,
+      "sentCount24h": 80,
+      "spamComplaints24h": 0,
+      "hardBounces24h": 0,
+      "warmupScore": 96,
+      "mailboxes": [
+        {
+          "id": "mb_401",
+          "address": "taylor@warm2.example.invalid",
+          "activeCampaigns": [],
+          "dailyCap": 1500
+        }
+      ]
+    }
+  ]
+}
