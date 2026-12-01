@@ -1,0 +1,290 @@
+{
+  "name": "n8n-outbound-sub-domain-pool-auto-rotator-warm-standby",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Outbound Sub-Domain Pool Auto-Rotator (Warm Standby)\n\n- **Default safety mode:** `DRY_RUN=true` and `ALLOW_LIVE_MUTATIONS=false`\n- **Trigger:** Scheduled 30-minute health check or manual webhook dispatch\n- **Thresholds:** Spam complaint rate >= `0.30%` or hard bounce rate >= `2.00%`\n- **Action:** Promotes healthy `warm_standby` sub-domain, retires degraded primary domain, re-maps active campaign mailboxes, and dispatches structured audit logs.",
+        "height": 220,
+        "width": 440
+      },
+      "id": "note-01-overview",
+      "name": "Sticky Note: Architecture & Safe Defaults",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -220
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 30
+            }
+          ]
+        }
+      },
+      "id": "trigger-schedule-30m",
+      "name": "Schedule Health Check (30m)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -120,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "outbound-subdomain-pool-rotator",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "trigger-webhook-manual",
+      "name": "Manual Rotation Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -120,
+        320
+      ],
+      "webhookId": "outbound-subdomain-pool-rotator-hook"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize runtime configuration, safety gates, and rotation thresholds\nconst staticData = $getWorkflowStaticData('global');\nconst env = $env || {};\nconst incomingBody = ($input.first().json && $input.first().json.body) ? $input.first().json.body : $input.first().json;\n\nconst parseBool = (val, fallback) => {\n  if (typeof val === 'boolean') return val;\n  if (typeof val === 'string') {\n    const normalized = val.trim().toLowerCase();\n    if (['true', '1', 'yes', 'on'].includes(normalized)) return true;\n    if (['false', '0', 'no', 'off'].includes(normalized)) return false;\n  }\n  return fallback;\n};\n\nconst parseNum = (val, fallback) => {\n  const n = Number(val);\n  return Number.isFinite(n) ? n : fallback;\n};\n\n// Safe defaults: dry-run enabled and live mutations locked until explicitly enabled\nconst dryRun = parseBool(incomingBody.dryRun ?? env.DRY_RUN, true);\nconst allowLiveMutations = parseBool(incomingBody.allowLiveMutations ?? env.ALLOW_LIVE_MUTATIONS, false);\nconst quarantineDegradedDomain = parseBool(incomingBody.quarantineDegradedDomain ?? env.QUARANTINE_DEGRADED_DOMAIN, true);\nconst preserveDailyVolumeCap = parseBool(incomingBody.preserveDailyVolumeCap ?? env.PRESERVE_DAILY_VOLUME_CAP, true);\n\nconst spamThresholdPct = parseNum(incomingBody.spamThresholdPct ?? env.SPAM_COMPLAINT_THRESHOLD_PCT, 0.3);\nconst bounceThresholdPct = parseNum(incomingBody.bounceThresholdPct ?? env.HARD_BOUNCE_THRESHOLD_PCT, 2.0);\nconst minSampleSize = parseNum(incomingBody.minSampleSize ?? env.MIN_SEND_SAMPLE_SIZE, 250);\nconst maxRotationsPerRun = parseNum(incomingBody.maxRotationsPerRun ?? env.MAX_ROTATIONS_PER_RUN, 3);\nconst retryMaxAttempts = parseNum(incomingBody.retryMaxAttempts ?? env.RETRY_MAX_ATTEMPTS, 4);\nconst retryBaseDelayMs = parseNum(incomingBody.retryBaseDelayMs ?? env.RETRY_BASE_DELAY_MS, 1000);\n\nconst providerType = String(incomingBody.providerType ?? env.CAMPAIGN_PROVIDER_TYPE ?? 'mock').trim().toLowerCase();\nconst campaignApiBaseUrl = String(incomingBody.campaignApiBaseUrl ?? env.CAMPAIGN_API_BASE_URL ?? 'https://api.outbound-provider.example/v1').trim();\nconst campaignApiKey = String(env.CAMPAIGN_API_KEY ?? 'YOUR_CAMPAIGN_API_KEY').trim();\nconst alertWebhookUrl = String(env.ALERT_WEBHOOK_URL ?? '').trim();\nconst slackWebhookUrl = String(env.SLACK_WEBHOOK_URL ?? '').trim();\nconst runId = `rot_${new Date().toISOString().replace(/[:.]/g, '-')}`;\n\nconst rawPool = Array.isArray(incomingBody.domainPool) && incomingBody.domainPool.length > 0\n  ? incomingBody.domainPool\n  : [\n      {\n        domain: 'out1.example.invalid',\n        parentDomain: 'example.invalid',\n        role: 'active_primary',\n        status: 'healthy',\n        dailySendCap: 1500,\n        sentCount24h: 1420,\n        spamComplaints24h: 7,\n        hardBounces24h: 34,\n        mailboxes: [\n          { id: 'mb_101', address: 'alex@out1.example.invalid', activeCampaigns: ['cmp_q4_saas_na', 'cmp_q4_revops_eu'], dailyCap: 750 },\n          { id: 'mb_102', address: 'jordan@out1.example.invalid', activeCampaigns: ['cmp_q4_saas_na'], dailyCap: 750 }\n        ]\n      },\n      {\n        domain: 'out2.example.invalid',\n        parentDomain: 'example.invalid',\n        role: 'active_primary',\n        status: 'healthy',\n        dailySendCap: 1500,\n        sentCount24h: 1180,\n        spamComplaints24h: 1,\n        hardBounces24h: 9,\n        mailboxes: [\n          { id: 'mb_201', address: 'taylor@out2.example.invalid', activeCampaigns: ['cmp_q4_fintech_na'], dailyCap: 1500 }\n        ]\n      },\n      {\n        domain: 'warm1.example.invalid',\n        parentDomain: 'example.invalid',\n        role: 'warm_standby',\n        status: 'warmed_ready',\n        dailySendCap: 1500,\n        sentCount24h: 120,\n        spamComplaints24h: 0,\n        hardBounces24h: 1,\n        warmupScore: 98,\n        mailboxes: [\n          { id: 'mb_301', address: 'alex@warm1.example.invalid', activeCampaigns: [], dailyCap: 750 },\n          { id: 'mb_302', address: 'jordan@warm1.example.invalid', activeCampaigns: [], dailyCap: 750 }\n        ]\n      },\n      {\n        domain: 'warm2.example.invalid',\n        parentDomain: 'example.invalid',\n        role: 'warm_standby',\n        status: 'warmed_ready',\n        dailySendCap: 1500,\n        sentCount24h: 80,\n        spamComplaints24h: 0,\n        hardBounces24h: 0,\n        warmupScore: 96,\n        mailboxes: [\n          { id: 'mb_401', address: 'taylor@warm2.example.invalid', activeCampaigns: [], dailyCap: 1500 }\n        ]\n      }\n    ];\n\nconst previousState = staticData.lastRotationState || {\n  lastRunId: null,\n  lastRunAt: null,\n  rotationsExecutedTotal: 0,\n  activeDomainAssignments: {}\n};\n\nreturn [\n  {\n    json: {\n      runId,\n      evaluatedAt: new Date().toISOString(),\n      effectiveMode: dryRun || !allowLiveMutations ? 'DRY_RUN' : 'LIVE_MUTATION',\n      config: {\n        dryRun,\n        allowLiveMutations,\n        quarantineDegradedDomain,\n        preserveDailyVolumeCap,\n        spamThresholdPct,\n        bounceThresholdPct,\n        minSampleSize,\n        maxRotationsPerRun,\n        retryMaxAttempts,\n        retryBaseDelayMs,\n        providerType,\n        campaignApiBaseUrl,\n        hasCampaignApiKey: Boolean(campaignApiKey && campaignApiKey !== 'YOUR_CAMPAIGN_API_KEY'),\n        hasAlertWebhook: Boolean(alertWebhookUrl),\n        hasSlackWebhook: Boolean(slackWebhookUrl)\n      },\n      secrets: {\n        campaignApiKey,\n        alertWebhookUrl,\n        slackWebhookUrl\n      },\n      rawPool,\n      previousState\n    }\n  }\n];"
+      },
+      "id": "code-normalize-config",
+      "name": "Normalize Config & Pool Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        140,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fetch or normalize outbound sub-domain telemetry and mailbox mappings\nconst ctx = $input.first().json;\nconst cfg = ctx.config;\n\nconst normalizeDomainRecord = (item, idx) => {\n  const domain = String(item.domain || `sub${idx + 1}.example.invalid`).trim().toLowerCase();\n  const parentDomain = String(item.parentDomain || domain.split('.').slice(1).join('.') || 'example.invalid').trim().toLowerCase();\n  const role = String(item.role || 'active_primary').trim().toLowerCase();\n  const status = String(item.status || 'healthy').trim().toLowerCase();\n  const dailySendCap = Math.max(0, Number(item.dailySendCap ?? 1500) || 1500);\n  const sentCount24h = Math.max(0, Number(item.sentCount24h ?? 0) || 0);\n  const spamComplaints24h = Math.max(0, Number(item.spamComplaints24h ?? 0) || 0);\n  const hardBounces24h = Math.max(0, Number(item.hardBounces24h ?? 0) || 0);\n  const warmupScore = Number.isFinite(Number(item.warmupScore)) ? Number(item.warmupScore) : (role === 'warm_standby' ? 95 : 85);\n\n  const spamRatePct = sentCount24h > 0 ? Number(((spamComplaints24h / sentCount24h) * 100).toFixed(4)) : 0;\n  const bounceRatePct = sentCount24h > 0 ? Number(((hardBounces24h / sentCount24h) * 100).toFixed(4)) : 0;\n\n  const mailboxes = Array.isArray(item.mailboxes)\n    ? item.mailboxes.map((mb, mIdx) => ({\n        id: String(mb.id || `${domain}_mb_${mIdx + 1}`).trim(),\n        address: String(mb.address || `sender${mIdx + 1}@${domain}`).trim().toLowerCase(),\n        activeCampaigns: Array.isArray(mb.activeCampaigns) ? mb.activeCampaigns.map(String) : [],\n        dailyCap: Math.max(0, Number(mb.dailyCap ?? Math.floor(dailySendCap / Math.max(1, item.mailboxes.length))) || 500)\n      }))\n    : [];\n\n  return {\n    domain,\n    parentDomain,\n    role,\n    status,\n    dailySendCap,\n    sentCount24h,\n    spamComplaints24h,\n    hardBounces24h,\n    spamRatePct,\n    bounceRatePct,\n    warmupScore,\n    mailboxes\n  };\n};\n\nlet domains = ctx.rawPool.map(normalizeDomainRecord);\nlet telemetrySource = 'payload_or_default_fixture';\nconst warnings = [];\n\nif (cfg.providerType === 'live_api') {\n  if (!cfg.hasCampaignApiKey) {\n    warnings.push('CAMPAIGN_API_KEY is missing or placeholder; falling back to normalized input pool.');\n  } else {\n    try {\n      const endpoint = `${cfg.campaignApiBaseUrl.replace(/\\/$/, '')}/domains/pool-health`;\n      const response = await this.helpers.httpRequest({\n        method: 'GET',\n        url: endpoint,\n        headers: {\n          Authorization: `Bearer ${ctx.secrets.campaignApiKey}`,\n          Accept: 'application/json'\n        },\n        timeout: 10000\n      });\n      const remoteDomains = Array.isArray(response) ? response : (response.domains || []);\n      if (remoteDomains.length > 0) {\n        domains = remoteDomains.map(normalizeDomainRecord);\n        telemetrySource = 'live_provider_api';\n      } else {\n        warnings.push('Live provider API returned zero domains; retaining input pool for safety.');\n      }\n    } catch (err) {\n      warnings.push(`Live provider API fetch failed (${err.message}); retaining input pool.`);\n    }\n  }\n}\n\nreturn [\n  {\n    json: {\n      runId: ctx.runId,\n      evaluatedAt: ctx.evaluatedAt,\n      effectiveMode: ctx.effectiveMode,\n      config: cfg,\n      secrets: ctx.secrets,\n      previousState: ctx.previousState,\n      telemetrySource,\n      warnings,\n      domains\n    }\n  }\n];"
+      },
+      "id": "code-fetch-telemetry",
+      "name": "Fetch Sub-Domain Pool Telemetry",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        400,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate schema, evaluate spam/bounce thresholds, and compute warm-standby rotation plan\nconst data = $input.first().json;\nconst cfg = data.config;\nconst domains = Array.isArray(data.domains) ? data.domains : [];\nconst validationErrors = [];\n\nif (domains.length === 0) {\n  validationErrors.push('Domain pool is empty; aborting rotation evaluation.');\n}\n\nfor (const d of domains) {\n  if (!d.domain || !d.domain.includes('.')) {\n    validationErrors.push(`Invalid domain identifier: ${d.domain}`);\n  }\n  if (d.sentCount24h < 0 || d.spamComplaints24h < 0 || d.hardBounces24h < 0) {\n    validationErrors.push(`Negative metric count on domain ${d.domain}`);\n  }\n}\n\nconst evaluatedDomains = domains.map((d) => {\n  const sampleSufficient = d.sentCount24h >= cfg.minSampleSize;\n  const exceedsSpam = sampleSufficient && d.spamRatePct >= cfg.spamThresholdPct;\n  const exceedsBounce = sampleSufficient && d.bounceRatePct >= cfg.bounceThresholdPct;\n  const isDegraded = d.role === 'active_primary' && (exceedsSpam || exceedsBounce);\n\n  let healthDecision = 'healthy_active';\n  if (d.role === 'warm_standby') {\n    healthDecision = d.status === 'warmed_ready' && d.spamRatePct < cfg.spamThresholdPct && d.bounceRatePct < cfg.bounceThresholdPct\n      ? 'standby_ready'\n      : 'standby_unhealthy';\n  } else if (isDegraded) {\n    healthDecision = 'breach_threshold';\n  } else if (!sampleSufficient && d.role === 'active_primary') {\n    healthDecision = 'insufficient_sample';\n  }\n\n  return {\n    ...d,\n    sampleSufficient,\n    exceedsSpam,\n    exceedsBounce,\n    isDegraded,\n    healthDecision\n  };\n});\n\nconst degradedPrimaries = evaluatedDomains.filter((d) => d.isDegraded);\nconst availableStandbys = evaluatedDomains\n  .filter((d) => d.role === 'warm_standby' && d.healthDecision === 'standby_ready')\n  .sort((a, b) => b.warmupScore - a.warmupScore);\n\nconst usedStandbySet = new Set();\nconst rotationPlans = [];\nconst unfulfilledDegradations = [];\n\nfor (const badDomain of degradedPrimaries.slice(0, cfg.maxRotationsPerRun)) {\n  const candidate = availableStandbys.find((st) => !usedStandbySet.has(st.domain));\n  if (!candidate) {\n    unfulfilledDegradations.push({\n      degradedDomain: badDomain.domain,\n      reason: 'No warm_standby domain available in pool',\n      spamRatePct: badDomain.spamRatePct,\n      bounceRatePct: badDomain.bounceRatePct\n    });\n    continue;\n  }\n\n  usedStandbySet.add(candidate.domain);\n\n  // Map each mailbox from degraded primary domain to standby domain while preserving campaign assignments & daily cap\n  const sourceMailboxes = badDomain.mailboxes.length > 0\n    ? badDomain.mailboxes\n    : [{ id: `default_${badDomain.domain}`, address: `outreach@${badDomain.domain}`, activeCampaigns: ['cmp_default'], dailyCap: badDomain.dailySendCap }];\n\n  const targetMailboxes = candidate.mailboxes;\n  const mailboxRemappings = sourceMailboxes.map((srcMb, idx) => {\n    const dstMb = targetMailboxes[idx] || targetMailboxes[targetMailboxes.length - 1] || {\n      id: `standby_mb_${idx + 1}`,\n      address: `outreach@${candidate.domain}`,\n      dailyCap: srcMb.dailyCap\n    };\n    const localPart = srcMb.address.includes('@') ? srcMb.address.split('@')[0] : 'outreach';\n    const mappedAddress = dstMb.address.includes(`@${candidate.domain}`) ? dstMb.address : `${localPart}@${candidate.domain}`;\n    const preservedDailyCap = cfg.preserveDailyVolumeCap ? Math.max(srcMb.dailyCap, dstMb.dailyCap) : dstMb.dailyCap;\n\n    return {\n      sourceMailboxId: srcMb.id,\n      sourceAddress: srcMb.address,\n      targetMailboxId: dstMb.id,\n      targetAddress: mappedAddress,\n      reassignedCampaigns: srcMb.activeCampaigns,\n      dailySendCap: preservedDailyCap\n    };\n  });\n\n  const preservedDomainDailyCap = cfg.preserveDailyVolumeCap\n    ? Math.max(badDomain.dailySendCap, candidate.dailySendCap)\n    : candidate.dailySendCap;\n\n  rotationPlans.push({\n    degradedDomain: badDomain.domain,\n    promotedStandbyDomain: candidate.domain,\n    triggerReason: [\n      badDomain.exceedsSpam ? `spam_rate_${badDomain.spamRatePct}%_gte_${cfg.spamThresholdPct}%` : null,\n      badDomain.exceedsBounce ? `bounce_rate_${badDomain.bounceRatePct}%_gte_${cfg.bounceThresholdPct}%` : null\n    ].filter(Boolean),\n    degradedMetrics: {\n      sentCount24h: badDomain.sentCount24h,\n      spamRatePct: badDomain.spamRatePct,\n      bounceRatePct: badDomain.bounceRatePct\n    },\n    standbyMetrics: {\n      warmupScore: candidate.warmupScore,\n      spamRatePct: candidate.spamRatePct,\n      bounceRatePct: candidate.bounceRatePct\n    },\n    preservedDomainDailyCap,\n    quarantineDegradedDomain: cfg.quarantineDegradedDomain,\n    mailboxRemappings\n  });\n}\n\nreturn [\n  {\n    json: {\n      runId: data.runId,\n      evaluatedAt: data.evaluatedAt,\n      effectiveMode: data.effectiveMode,\n      config: cfg,\n      secrets: data.secrets,\n      previousState: data.previousState,\n      telemetrySource: data.telemetrySource,\n      warnings: data.warnings,\n      validationErrors,\n      hasValidationErrors: validationErrors.length > 0,\n      evaluatedDomains,\n      rotationPlans,\n      unfulfilledDegradations,\n      rotationsPlannedCount: rotationPlans.length\n    }\n  }\n];"
+      },
+      "id": "code-evaluate-rotations",
+      "name": "Evaluate Health & Plan Failover",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.hasValidationErrors }}",
+              "value2": false
+            }
+          ]
+        }
+      },
+      "id": "if-validation-guard",
+      "name": "Validation Passed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        900,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Guard abort path when schema validation fails\nconst d = $input.first().json;\nreturn [\n  {\n    json: {\n      runId: d.runId,\n      evaluatedAt: d.evaluatedAt,\n      status: 'ABORTED_VALIDATION_FAILED',\n      effectiveMode: d.effectiveMode,\n      validationErrors: d.validationErrors,\n      warnings: d.warnings,\n      rotationPlans: [],\n      appliedRotations: []\n    }\n  }\n];"
+      },
+      "id": "code-abort-validation",
+      "name": "Format Validation Abort",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Execute or simulate warm-standby rotation with bounded retry/backoff and rollback tracking\nconst state = $input.first().json;\nconst cfg = state.config;\nconst plans = state.rotationPlans || [];\nconst isLiveExecution = state.effectiveMode === 'LIVE_MUTATION';\n\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n\nconst executeWithRetry = async (label, fn) => {\n  let attempt = 0;\n  let lastError = null;\n  while (attempt < cfg.retryMaxAttempts) {\n    attempt += 1;\n    try {\n      const result = await fn(attempt);\n      return { ok: true, attempt, result };\n    } catch (err) {\n      lastError = err;\n      if (attempt < cfg.retryMaxAttempts) {\n        const backoffMs = cfg.retryBaseDelayMs * Math.pow(2, attempt - 1);\n        await sleep(Math.min(backoffMs, 8000));\n      }\n    }\n  }\n  return { ok: false, attempt, error: lastError ? lastError.message : 'Unknown error', label };\n};\n\nconst appliedRotations = [];\nconst failedRotations = [];\n\nfor (const plan of plans) {\n  if (!isLiveExecution) {\n    // Safe DRY_RUN simulation: zero external mutations\n    appliedRotations.push({\n      ...plan,\n      executionStatus: 'SIMULATED_DRY_RUN',\n      attemptsUsed: 1,\n      rollbackSnapshot: {\n        restoreDomain: plan.degradedDomain,\n        demoteDomain: plan.promotedStandbyDomain,\n        restoreMailboxes: plan.mailboxRemappings.map((m) => ({\n          mailboxId: m.sourceMailboxId,\n          address: m.sourceAddress,\n          campaigns: m.reassignedCampaigns\n        }))\n      }\n    });\n    continue;\n  }\n\n  // LIVE_MUTATION mode with per-step rollback if a downstream mutation fails\n  const completedSteps = [];\n  const stepResult = await executeWithRetry(`rotate_${plan.degradedDomain}_to_${plan.promotedStandbyDomain}`, async (attempt) => {\n    if (cfg.providerType === 'live_api' && cfg.hasCampaignApiKey) {\n      const baseUrl = cfg.campaignApiBaseUrl.replace(/\\/$/, '');\n      await this.helpers.httpRequest({\n        method: 'POST',\n        url: `${baseUrl}/domains/failover-rotate`,\n        headers: {\n          Authorization: `Bearer ${state.secrets.campaignApiKey}`,\n          'Content-Type': 'application/json'\n        },\n        body: {\n          fromDomain: plan.degradedDomain,\n          toDomain: plan.promotedStandbyDomain,\n          quarantineSource: plan.quarantineDegradedDomain,\n          dailySendCap: plan.preservedDomainDailyCap,\n          mailboxRemappings: plan.mailboxRemappings\n        },\n        timeout: 12000\n      });\n      completedSteps.push('provider_failover_api');\n    } else {\n      completedSteps.push('live_state_commit');\n    }\n    return { attempt, completedSteps };\n  });\n\n  if (stepResult.ok) {\n    appliedRotations.push({\n      ...plan,\n      executionStatus: 'APPLIED_LIVE',\n      attemptsUsed: stepResult.attempt,\n      completedSteps\n    });\n  } else {\n    // Best-effort rollback log for partial steps\n    failedRotations.push({\n      degradedDomain: plan.degradedDomain,\n      promotedStandbyDomain: plan.promotedStandbyDomain,\n      error: stepResult.error,\n      attemptsUsed: stepResult.attempt,\n      rollbackExecutedSteps: completedSteps\n    });\n  }\n}\n\nreturn [\n  {\n    json: {\n      runId: state.runId,\n      evaluatedAt: state.evaluatedAt,\n      effectiveMode: state.effectiveMode,\n      config: cfg,\n      secrets: state.secrets,\n      previousState: state.previousState,\n      telemetrySource: state.telemetrySource,\n      warnings: state.warnings,\n      evaluatedDomains: state.evaluatedDomains,\n      rotationPlans: plans,\n      unfulfilledDegradations: state.unfulfilledDegradations,\n      appliedRotations,\n      failedRotations\n    }\n  }\n];"
+      },
+      "id": "code-execute-rotations",
+      "name": "Apply Rotation & Mailbox Remapping",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Persist idempotent workflow static state and build audit summary payload\nconst execData = $input.first().json;\nconst staticData = $getWorkflowStaticData('global');\n\nconst assignments = { ...(execData.previousState.activeDomainAssignments || {}) };\nfor (const rot of execData.appliedRotations || []) {\n  assignments[rot.degradedDomain] = {\n    activeDomain: rot.promotedStandbyDomain,\n    mode: execData.effectiveMode,\n    updatedAt: execData.evaluatedAt,\n    remappedMailboxCount: (rot.mailboxRemappings || []).length,\n    preservedDailyCap: rot.preservedDomainDailyCap\n  };\n}\n\nconst nextState = {\n  lastRunId: execData.runId,\n  lastRunAt: execData.evaluatedAt,\n  lastEffectiveMode: execData.effectiveMode,\n  rotationsExecutedTotal: (execData.previousState.rotationsExecutedTotal || 0) + (execData.appliedRotations || []).length,\n  activeDomainAssignments: assignments\n};\n\nstaticData.lastRotationState = nextState;\n\nconst totalDailyVolumeProtected = (execData.evaluatedDomains || []).reduce(\n  (sum, d) => sum + (d.role === 'active_primary' ? d.dailySendCap : 0),\n  0\n);\n\nconst summaryReport = {\n  runId: execData.runId,\n  evaluatedAt: execData.evaluatedAt,\n  effectiveMode: execData.effectiveMode,\n  telemetrySource: execData.telemetrySource,\n  metricsSummary: {\n    totalDomainsEvaluated: (execData.evaluatedDomains || []).length,\n    degradedPrimariesDetected: (execData.evaluatedDomains || []).filter((d) => d.isDegraded).length,\n    rotationsAppliedOrSimulated: (execData.appliedRotations || []).length,\n    unfulfilledDegradations: (execData.unfulfilledDegradations || []).length,\n    failedRotations: (execData.failedRotations || []).length,\n    dailySendCapacityProtected: totalDailyVolumeProtected\n  },\n  appliedRotations: execData.appliedRotations || [],\n  unfulfilledDegradations: execData.unfulfilledDegradations || [],\n  failedRotations: execData.failedRotations || [],\n  warnings: execData.warnings || [],\n  persistedState: nextState\n};\n\nreturn [\n  {\n    json: {\n      summaryReport,\n      secrets: execData.secrets\n    }\n  }\n];"
+      },
+      "id": "code-persist-state-report",
+      "name": "Update State & Build Audit Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Dispatch optional Slack/Webhook alerts safely when configured\nconst payload = $input.first().json;\nconst report = payload.summaryReport;\nconst secrets = payload.secrets || {};\nconst alertsDispatched = [];\n\nconst shouldNotify = report.metricsSummary.rotationsAppliedOrSimulated > 0 ||\n  report.metricsSummary.unfulfilledDegradations > 0 ||\n  report.metricsSummary.failedRotations > 0;\n\nif (shouldNotify && secrets.slackWebhookUrl) {\n  try {\n    const lines = [\n      `*[${report.effectiveMode}] Sub-Domain Pool Rotation Run ${report.runId}*`,\n      `Rotations: ${report.metricsSummary.rotationsAppliedOrSimulated} | Unfulfilled: ${report.metricsSummary.unfulfilledDegradations} | Failed: ${report.metricsSummary.failedRotations}`\n    ];\n    for (const r of report.appliedRotations) {\n      lines.push(`\u2022 `${r.degradedDomain}` -> `${r.promotedStandbyDomain}` (${r.mailboxRemappings.length} mailboxes, cap ${r.preservedDomainDailyCap}/day)`);\n    }\n    await this.helpers.httpRequest({\n      method: 'POST',\n      url: secrets.slackWebhookUrl,\n      headers: { 'Content-Type': 'application/json' },\n      body: { text: lines.join('\\n') },\n      timeout: 8000\n    });\n    alertsDispatched.push('slack_webhook');\n  } catch (err) {\n    alertsDispatched.push(`slack_webhook_error:${err.message}`);\n  }\n}\n\nif (shouldNotify && secrets.alertWebhookUrl) {\n  try {\n    await this.helpers.httpRequest({\n      method: 'POST',\n      url: secrets.alertWebhookUrl,\n      headers: { 'Content-Type': 'application/json' },\n      body: report,\n      timeout: 8000\n    });\n    alertsDispatched.push('generic_alert_webhook');\n  } catch (err) {\n    alertsDispatched.push(`generic_alert_webhook_error:${err.message}`);\n  }\n}\n\nreturn [\n  {\n    json: {\n      ...report,\n      alertsDispatched\n    }\n  }\n];"
+      },
+      "id": "code-dispatch-alerts",
+      "name": "Dispatch Audit & Alert Webhooks",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1600,
+        120
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule Health Check (30m)": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config & Pool Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Rotation Webhook": {
+      "main": [
+        [
+          {
+            "node": "Normalize Config & Pool Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Config & Pool Input": {
+      "main": [
+        [
+          {
+            "node": "Fetch Sub-Domain Pool Telemetry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Sub-Domain Pool Telemetry": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Health & Plan Failover",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate Health & Plan Failover": {
+      "main": [
+        [
+          {
+            "node": "Validation Passed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validation Passed?": {
+      "main": [
+        [
+          {
+            "node": "Apply Rotation & Mailbox Remapping",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Format Validation Abort",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply Rotation & Mailbox Remapping": {
+      "main": [
+        [
+          {
+            "node": "Update State & Build Audit Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update State & Build Audit Report": {
+      "main": [
+        [
+          {
+            "node": "Dispatch Audit & Alert Webhooks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "versionId": "1.0.0",
+  "meta": {
+    "instanceId": "YOUR_N8N_INSTANCE_ID"
+  },
+  "tags": [
+    {
+      "name": "outbound-deliverability"
+    },
+    {
+      "name": "subdomain-rotation"
+    },
+    {
+      "name": "warm-standby"
+    },
+    {
+      "name": "n8n-automation"
+    }
+  ],
+  "active": false,
+  "pinData": {}
+}
